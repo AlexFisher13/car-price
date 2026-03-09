@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="ru" xmlns:th="http://www.thymeleaf.org">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Амортизация автомобилей</title>
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+    <style>
+        body { background: #f8f9fa; }
+        .card { border: none; box-shadow: 0 1px 4px rgba(0,0,0,.1); }
+        #chart-wrapper { position: relative; height: 460px; }
+        .series-badge {
+            display: inline-flex; align-items: center; gap: 6px;
+            padding: 4px 10px; border-radius: 20px;
+            font-size: .85rem; margin: 3px;
+        }
+        .series-badge .remove-btn {
+            cursor: pointer; font-weight: bold; opacity: .7;
+        }
+        .series-badge .remove-btn:hover { opacity: 1; }
+        #import-section { border-top: 1px solid #dee2e6; padding-top: 1rem; }
+        #progress-bar-wrap { display: none; }
+    </style>
+</head>
+<body>
+<div class="container py-4">
+
+    <!-- Header -->
+    <div class="mb-4">
+        <h2 class="fw-bold mb-0">Амортизация автомобилей</h2>
+        <p class="text-muted small mb-0">Средняя цена объявлений Drom.ru по возрасту автомобиля</p>
+    </div>
+
+    <!-- Selection card -->
+    <div class="card mb-3">
+        <div class="card-body">
+            <div class="row g-2 align-items-end">
+                <div class="col-sm-4">
+                    <label class="form-label fw-semibold">Марка</label>
+                    <select id="brandSelect" class="form-select">
+                        <option value="">— загрузка —</option>
+                    </select>
+                </div>
+                <div class="col-sm-4">
+                    <label class="form-label fw-semibold">Модель</label>
+                    <select id="modelSelect" class="form-select" disabled>
+                        <option value="">— выберите марку —</option>
+                    </select>
+                </div>
+                <div class="col-sm-4 d-flex gap-2">
+                    <button id="addBtn" class="btn btn-primary flex-fill" disabled>
+                        Добавить на график
+                    </button>
+                    <button id="clearBtn" class="btn btn-outline-secondary">Очистить</button>
+                </div>
+            </div>
+
+            <!-- Active series -->
+            <div id="seriesContainer" class="mt-3"></div>
+        </div>
+    </div>
+
+    <!-- Chart card -->
+    <div class="card mb-4">
+        <div class="card-body">
+            <div id="chart-wrapper">
+                <canvas id="myChart"></canvas>
+            </div>
+            <p id="noDataMsg" class="text-center text-muted mt-3" style="display:none">
+                Добавьте модель на график, чтобы увидеть данные
+            </p>
+        </div>
+    </div>
+
+    <!-- Import section -->
+    <div class="card">
+        <div class="card-body" id="import-section">
+            <h6 class="fw-semibold mb-2">Импорт данных из CSV</h6>
+            <p class="text-muted small">
+                Первый запуск импортирует ~5 ГБ CSV в PostgreSQL. Займёт несколько минут.
+                <strong>Все существующие данные будут удалены.</strong>
+            </p>
+            <div class="d-flex align-items-center gap-3">
+                <button id="importBtn" class="btn btn-warning btn-sm">Начать импорт</button>
+                <span id="importStatus" class="text-muted small"></span>
+            </div>
+            <div id="progress-bar-wrap" class="mt-2">
+                <div class="progress" style="height: 6px;">
+                    <div id="progressBar" class="progress-bar progress-bar-striped progress-bar-animated"
+                         style="width: 100%"></div>
+                </div>
+                <p id="progressText" class="small text-muted mt-1"></p>
+            </div>
+        </div>
+    </div>
+
+</div>
+
+<script>
+// ─── Chart setup ────────────────────────────────────────────────────────────
+const PALETTE = [
+    '#2563eb','#dc2626','#16a34a','#d97706',
+    '#7c3aed','#0891b2','#db2777','#65a30d'
+];
+
+const ctx = document.getElementById('myChart').getContext('2d');
+const chart = new Chart(ctx, {
+    type: 'scatter',
+    data: { datasets: [] },
+    options: {
+        animation: false,
+        plugins: {
+            legend: { position: 'top' },
+            tooltip: {
+                callbacks: {
+                    label: (ctx) => {
+                        const p = ctx.raw;
+                        return `${ctx.dataset.label}: ${fmt(p.y)} ₽  (${p.age} лет, ${p.count} объявл.)`;
+                    }
+                }
+            }
+        },
+        scales: {
+            x: {
+                type: 'linear',
+                title: { display: true, text: 'Возраст автомобиля (лет)' },
+                min: 0,
+                ticks: { stepSize: 1 }
+            },
+            y: {
+                title: { display: true, text: 'Средняя цена (₽)' },
+                ticks: {
+                    callback: (v) => fmt(v) + ' ₽'
+                }
+            }
+        }
+    }
+});
+
+function fmt(n) {
+    return Number(n).toLocaleString('ru-RU');
+}
+
+// ─── Load brands ─────────────────────────────────────────────────────────────
+async function loadBrands() {
+    const res  = await fetch('/api/brands');
+    const list = await res.json();
+    const sel  = document.getElementById('brandSelect');
+    sel.innerHTML = '<option value="">— выберите марку —</option>';
+    list.forEach(b => {
+        const opt = document.createElement('option');
+        opt.value       = b.slug;
+        opt.textContent = b.displayName;
+        sel.appendChild(opt);
+    });
+}
+
+// ─── Brand change → load models ──────────────────────────────────────────────
+document.getElementById('brandSelect').addEventListener('change', async function () {
+    const slug   = this.value;
+    const mSel   = document.getElementById('modelSelect');
+    const addBtn = document.getElementById('addBtn');
+
+    mSel.innerHTML = '<option value="">— загрузка —</option>';
+    mSel.disabled  = true;
+    addBtn.disabled = true;
+
+    if (!slug) return;
+
+    const res    = await fetch(`/api/models?brand=${encodeURIComponent(slug)}`);
+    const models = await res.json();
+    mSel.innerHTML = '<option value="">— выберите модель —</option>';
+    models.forEach(m => {
+        const opt = document.createElement('option');
+        opt.value = opt.textContent = m;
+        mSel.appendChild(opt);
+    });
+    mSel.disabled = false;
+});
+
+document.getElementById('modelSelect').addEventListener('change', function () {
+    document.getElementById('addBtn').disabled = !this.value;
+});
+
+// ─── Add series ───────────────────────────────────────────────────────────────
+document.getElementById('addBtn').addEventListener('click', async () => {
+    const brand = document.getElementById('brandSelect').value;
+    const model = document.getElementById('modelSelect').value;
+    if (!brand || !model) return;
+
+    const key = `${brand}||${model}`;
+    if (chart.data.datasets.some(d => d.key === key)) return; // already added
+
+    const res    = await fetch(`/api/depreciation?brand=${encodeURIComponent(brand)}&model=${encodeURIComponent(model)}`);
+    const series = await res.json();
+
+    if (!series.points || series.points.length === 0) {
+        alert(`Недостаточно данных для "${series.label}"`);
+        return;
+    }
+
+    const color = PALETTE[chart.data.datasets.length % PALETTE.length];
+    chart.data.datasets.push({
+        key,
+        label:           series.label,
+        data:            series.points.map(p => ({ x: p.age, y: p.avgPrice, age: p.age, count: p.count })),
+        borderColor:     color,
+        backgroundColor: color,
+        showLine:        true,
+        tension:         0.3,
+        pointRadius:     4,
+        pointHoverRadius: 6
+    });
+    chart.update();
+
+    addSeriesBadge(key, series.label, color);
+    document.getElementById('noDataMsg').style.display = 'none';
+});
+
+// ─── Series badges ────────────────────────────────────────────────────────────
+function addSeriesBadge(key, label, color) {
+    const container = document.getElementById('seriesContainer');
+    const badge = document.createElement('span');
+    badge.className = 'series-badge';
+    badge.dataset.key = key;
+    badge.style.background = color + '22';
+    badge.style.border = `1px solid ${color}`;
+    badge.style.color  = color;
+    badge.innerHTML = `${label} <span class="remove-btn" title="Удалить">✕</span>`;
+    badge.querySelector('.remove-btn').addEventListener('click', () => removeSeries(key));
+    container.appendChild(badge);
+}
+
+function removeSeries(key) {
+    const idx = chart.data.datasets.findIndex(d => d.key === key);
+    if (idx !== -1) {
+        chart.data.datasets.splice(idx, 1);
+        chart.update();
+    }
+    document.querySelector(`.series-badge[data-key="${CSS.escape(key)}"]`)?.remove();
+    if (chart.data.datasets.length === 0) {
+        document.getElementById('noDataMsg').style.display = 'block';
+    }
+}
+
+// ─── Clear ───────────────────────────────────────────────────────────────────
+document.getElementById('clearBtn').addEventListener('click', () => {
+    chart.data.datasets = [];
+    chart.update();
+    document.getElementById('seriesContainer').innerHTML = '';
+    document.getElementById('noDataMsg').style.display = 'none';
+});
+
+// ─── Import ───────────────────────────────────────────────────────────────────
+let pollTimer = null;
+
+document.getElementById('importBtn').addEventListener('click', async () => {
+    if (!confirm('Запустить импорт? Существующие данные будут удалены и загружены заново.')) return;
+
+    const btn = document.getElementById('importBtn');
+    btn.disabled = true;
+
+    const res = await fetch('/api/import', { method: 'POST' });
+    if (!res.ok) {
+        const err = await res.json();
+        alert(err.error || 'Ошибка запуска импорта');
+        btn.disabled = false;
+        return;
+    }
+
+    document.getElementById('progress-bar-wrap').style.display = 'block';
+    document.getElementById('importStatus').textContent = 'Импорт запущен…';
+    pollTimer = setInterval(pollImportStatus, 3000);
+});
+
+async function pollImportStatus() {
+    const res  = await fetch('/api/import/status');
+    const data = await res.json();
+
+    const statusMap = { IDLE: 'Ожидание', RUNNING: 'Импорт…', DONE: 'Готово', ERROR: 'Ошибка' };
+    const processed = data.processedRows.toLocaleString('ru-RU');
+    const inserted  = data.insertedRows.toLocaleString('ru-RU');
+
+    document.getElementById('importStatus').textContent = statusMap[data.status] || data.status;
+    document.getElementById('progressText').textContent =
+        `Обработано строк: ${processed} | Вставлено: ${inserted}` +
+        (data.errorMessage ? ` | Ошибка: ${data.errorMessage}` : '');
+
+    if (data.status === 'DONE' || data.status === 'ERROR') {
+        clearInterval(pollTimer);
+        document.getElementById('importBtn').disabled = false;
+        document.getElementById('progress-bar-wrap').style.display = 'none';
+        if (data.status === 'DONE') {
+            document.getElementById('importStatus').textContent =
+                `Импорт завершён. Вставлено: ${inserted} записей`;
+            await loadBrands(); // refresh brand list
+        }
+    }
+}
+
+// ─── Init ─────────────────────────────────────────────────────────────────────
+loadBrands();
+document.getElementById('noDataMsg').style.display = 'block';
+</script>
+</body>
+</html>
